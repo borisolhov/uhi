@@ -1,4 +1,4 @@
-import { fmt } from './grid.js';
+import { fmt } from './grid.js?v=e7fab699b1';
 
 const [meta, cfg] = await Promise.all([
   fetch('data/cities.json').then(r => r.json()),

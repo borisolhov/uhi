@@ -1,4 +1,4 @@
-import { cellOf, cellPolygon, hexesInBox, valuesAt, classIndex, fmt } from './grid.js';
+import { cellOf, cellPolygon, hexesInBox, valuesAt, classIndex, fmt } from './grid.js?v=e7fab699b1';
 
 const BASEMAP = 'https://tiles.openfreemap.org/styles/positron';
 const GEOCODER = 'https://nominatim.openstreetmap.org/search';
