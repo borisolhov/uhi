@@ -54,19 +54,48 @@ CITIES = {  # порядок = порядок у перемикачі на са�
 }
 # Міста, денну ΔT яких не можна порівнювати з іншими (еталон дорівнює середній LST забудови).
 DT_DAY_NOT_COMPARABLE = {"dnipro"}
-# Короткі застереження, які сайт показує в картці кварталу й на сторінці порівняння.
+# Короткі застереження, які сайт показує в картці комірки й на сторінці порівняння.
 CITY_NOTES = {
-    "dnipro": "Заміський еталон Дніпра (степові поля, близько 35,5 °C) такий самий гарячий, як забудова "
-              "в середньому, тому денна ΔT міста близька до нуля. Її показано, але в статті вона не входить "
-              "до денного порівняння міст. Нічна ΔT, UTFVI, NDVI й тип забудови для Дніпра порівнянні з іншими містами.",
+    "dnipro": "Степові поля довкола Дніпра (близько 35,5 °C) такі самі гарячі, як забудова в середньому, тому "
+              "денний перегрів міста близький до нуля. Його показано, але в статті він не входить до денного "
+              "порівняння міст. Нічний перегрів, гарячі точки (UTFVI), зелень і тип забудови для Дніпра "
+              "порівнянні з іншими містами.",
     "kharkiv": "Частина забудови Харкова пошкоджена внаслідок бойових дій: знімки Landsat 2023–2025 це бачать, "
-               "а OpenStreetMap може ще не відображати. Окремі квартали можуть виглядати не так, як до 2022 року.",
+               "а OpenStreetMap може ще не відображати. Окремі комірки можуть виглядати не так, як до 2022 року.",
 }
 EE_BANDS = ["dt_day", "dt_night", "utfvi", "ndvi", "urban"]        # потрібні смуги з Earth Engine
-OUT_BANDS = ["dt_day", "dt_night", "utfvi", "ndvi", "bld_type", "urban"]
+OUT_BANDS = ["dt_day", "dt_night", "utfvi", "ndvi", "bld_type", "urban", "f_built"]
+EXTRA_SCALES = {"f_built": 1000}                            # частка площі під дахами будівель (OSM), 0..1
 NODATA_IN, NODATA_OUT = -9999.0, -32768
 DOMINANT_MIN = 0.5      # частка площі забудови, з якої клас вважається домінантним; інакше «змішана»
 R_EARTH = 6378137.0
+# Шестикутні комірки показу: площа 1 га (як квадрат 100 м), вершиною догори (pointy-top).
+# Розрахунок лишається на квадратній сітці 100 м; кожен шестикутник бере значення тієї
+# квадратної комірки, у яку потрапляє його центр (без усереднення).
+HEX_AREA = 10000.0
+HEX_A = math.sqrt(2 * HEX_AREA / (3 * math.sqrt(3)))      # сторона ≈ 62,04 м
+PNG_RES_M = 20.0                                          # крок картинки на місцевості, м
+SQ3 = math.sqrt(3)
+
+
+def hex_of(px, py, a=HEX_A):
+    """Осьові координати (q, r) шестикутника для точок (px, py) у метрах від кута сітки (y догори).
+    Те саме, що hexOf() у web/js/grid.js."""
+    q = (SQ3 / 3 * px - py / 3) / a
+    r = (2 / 3 * py) / a
+    x, z = q, r
+    y = -x - z
+    rx, ry, rz = np.floor(x + 0.5), np.floor(y + 0.5), np.floor(z + 0.5)
+    dx, dy, dz = np.abs(rx - x), np.abs(ry - y), np.abs(rz - z)
+    fx = (dx > dy) & (dx > dz)
+    fz = ~fx & ~(dy > dz)
+    rx = np.where(fx, -ry - rz, rx)
+    rz = np.where(fz, -rx - ry, rz)
+    return rx, rz
+
+
+def hex_center(q, r, a=HEX_A):
+    return a * (SQ3 * q + SQ3 / 2 * r), a * 1.5 * r
 
 
 def merc_to_lonlat(x, y):
@@ -93,13 +122,28 @@ def hex_rgb(h):
 
 
 def to_png(v, layer, path):
+    """Палітровий PNG: індекс 0 — прозорий (немає даних), 1..n — класи шару."""
     cls = classify(v, layer)
-    rgba = np.zeros(v.shape + (4,), dtype=np.uint8)
-    for i, c in enumerate(layer["colors"]):
-        m = cls == i
-        rgba[m, :3] = hex_rgb(c)
-        rgba[m, 3] = 255
-    Image.fromarray(rgba, "RGBA").save(path, optimize=True)
+    idx = (cls + 1).astype(np.uint8)                     # -1 (немає даних) → 0
+    img = Image.fromarray(idx, "P")
+    pal = [0, 0, 0] + [c for col in layer["colors"] for c in hex_rgb(col)]
+    img.putpalette(pal + [0] * (768 - len(pal)))
+    img.save(path, optimize=True, transparency=0)
+
+
+def osm_band(bld_path, band, prof):
+    """Смуга растру OSM у сітці Earth Engine (NaN поза зоною OSM); вирівнювання як у dominant_type."""
+    with rasterio.open(bld_path) as b:
+        t, res = prof["transform"], prof["transform"].a
+        dc, dr = int(round((b.transform.c - t.c) / res)), int(round((t.f - b.transform.f) / res))
+        small = b.read(band, masked=True).filled(np.nan).astype("float32")
+    H, W = prof["height"], prof["width"]
+    out = np.full((H, W), np.nan, dtype="float32")
+    h, w = small.shape
+    r0, c0, r1, c1 = max(dr, 0), max(dc, 0), min(dr + h, H), min(dc + w, W)
+    if r1 > r0 and c1 > c0:
+        out[r0:r1, c0:c1] = small[r0 - dr:r1 - dr, c0 - dc:c1 - dc]
+    return out
 
 
 def dominant_type(bld_path, cls_path, prof):
@@ -167,9 +211,11 @@ def load_city(cid):
     has_osm = bld.exists() and cls.exists()
     if has_osm:
         bands["bld_type"] = dominant_type(bld, cls, prof)
+        bands["f_built"] = osm_band(bld, 3, prof)
     else:
         bands["bld_type"] = np.full(bands["dt_day"].shape, np.nan, dtype="float32")
-    return {k: bands[k] for k in EE_BANDS + ["bld_type"]}, prof, has_osm
+        bands["f_built"] = np.full(bands["dt_day"].shape, np.nan, dtype="float32")
+    return {k: bands[k] for k in EE_BANDS + ["bld_type", "f_built"]}, prof, has_osm
 
 
 def city_stats(b, layers):
@@ -200,37 +246,47 @@ def city_stats(b, layers):
     return st
 
 
-def warp_3857(bands, prof):
-    """Перепроєкція найближчим сусідом (значення не усереднюються) у сітку ~100 м на місцевості."""
-    left, bottom, right, top = rasterio.transform.array_bounds(prof["height"], prof["width"], prof["transform"])
-    lat_c = transform_bounds(prof["crs"], "EPSG:4326", left, bottom, right, top)
-    lat_c = (lat_c[1] + lat_c[3]) / 2
-    res = 100.0 / math.cos(math.radians(lat_c))     # 100 м на місцевості в метрах Меркатора
-    dst_t, w, h = calculate_default_transform(prof["crs"], "EPSG:3857", prof["width"], prof["height"],
-                                              left, bottom, right, top, resolution=res)
-    out = {}
-    for k, a in bands.items():
-        d = np.full((h, w), np.nan, dtype="float32")
-        reproject(a, d, src_transform=prof["transform"], src_crs=prof["crs"], src_nodata=np.nan,
-                  dst_transform=dst_t, dst_crs="EPSG:3857", dst_nodata=np.nan,
-                  resampling=Resampling.nearest)
-        out[k] = d
-    return out, dst_t, w, h
+def hex_images(bands, prof, layers, outdir):
+    """PNG у Web Mercator, де кожен піксель (≈20 м) бере колір свого шестикутника.
+    Повертає (x0, y0, res, w, h) сітки картинки в метрах Меркатора."""
+    from pyproj import Transformer
+    tu, H0, W0 = prof["transform"], prof["height"], prof["width"]
+    left, bottom, right, top = rasterio.transform.array_bounds(H0, W0, tu)
+    ml, mb, mr, mt = transform_bounds(prof["crs"], "EPSG:3857", left, bottom, right, top, densify_pts=50)
+    lat_c = math.degrees(2 * math.atan(math.exp((mb + mt) / 2 / R_EARTH)) - math.pi / 2)
+    res = PNG_RES_M / math.cos(math.radians(lat_c))
+    w, h = int(math.ceil((mr - ml) / res)), int(math.ceil((mt - mb) / res))
+    xs = ml + (np.arange(w) + 0.5) * res
+    ys = mt - (np.arange(h) + 0.5) * res
+    X, Y = np.meshgrid(xs, ys)
+    lon = np.degrees(X / R_EARTH)
+    lat = np.degrees(2 * np.arctan(np.exp(Y / R_EARTH)) - np.pi / 2)
+    ux, uy = Transformer.from_crs("EPSG:4326", prof["crs"], always_xy=True).transform(lon, lat)
+    q, r = hex_of(ux - tu.c, uy - tu.f)
+    cx, cy = hex_center(q, r)
+    col = np.floor(cx / tu.a).astype(np.int64)
+    row = np.floor(-cy / tu.a).astype(np.int64)
+    inside = (col >= 0) & (row >= 0) & (col < W0) & (row < H0)
+    idx = np.where(inside, row * W0 + col, 0)
+    made = []
+    for k in layers:
+        v = np.where(inside, bands[k].ravel()[idx], np.nan)
+        if np.isfinite(v).any():
+            to_png(v, layers[k], outdir / f"{k}.png")
+            made.append(k)
+    return (ml, mt, res, w, h), made
 
 
 def scale_of(k, layers):
-    return layers[k]["scale"] if k in layers else 1
+    return layers[k]["scale"] if k in layers else EXTRA_SCALES.get(k, 1)
 
 
 def process(cid, layers):
     b_utm, prof, has_osm = load_city(cid)
     stats = city_stats(b_utm, layers)
-    b, t, w, h = warp_3857(b_utm, prof)
     d = OUT / cid
     d.mkdir(parents=True, exist_ok=True)
-    for k in layers:
-        if np.isfinite(b[k]).any():
-            to_png(b[k], layers[k], d / f"{k}.png")
+    (x0, y0, res, w, h), made = hex_images(b_utm, prof, layers, d)
     # Значення для кліку — в ОРИГІНАЛЬНІЙ сітці UTM (без перепроєкції), щоб збігалися з Earth Engine;
     # перепроєкція потрібна лише картинкам. Браузер переводить lon/lat у UTM через proj4.
     H0, W0 = prof["height"], prof["width"]
@@ -245,17 +301,16 @@ def process(cid, layers):
     epsg = prof["crs"].to_epsg()
     assert epsg and 32601 <= epsg <= 32660, f"очікую UTM північної півкулі, отримав {prof['crs']}"
     tu = prof["transform"]
-    x0, y0, res = t.c, t.f, t.a          # сітка картинок у Web Mercator
     corners = [merc_to_lonlat(x0, y0), merc_to_lonlat(x0 + w * res, y0),
                merc_to_lonlat(x0 + w * res, y0 - h * res), merc_to_lonlat(x0, y0 - h * res)]
     return {
         "id": cid, "name": CITIES[cid],
         "grid": {"crs": f"EPSG:{epsg}", "proj4": f"+proj=utm +zone={epsg - 32600} +datum=WGS84 +units=m +no_defs",
-                 "x0": tu.c, "y0": tu.f, "res": tu.a, "width": W0, "height": H0},
+                 "x0": tu.c, "y0": tu.f, "res": tu.a, "width": W0, "height": H0, "hex_a": HEX_A},
         "corners": corners,               # TL, TR, BR, BL у lon/lat — для image-джерела MapLibre
         "bands": OUT_BANDS, "scales": [scale_of(k, layers) for k in OUT_BANDS],
         "nodata": NODATA_OUT,
-        "layers": [k for k in layers if (d / f"{k}.png").exists()],
+        "layers": made,
         "stats": stats,
         "osm": has_osm,
         "dt_day_comparable": cid not in DT_DAY_NOT_COMPARABLE,

@@ -21,7 +21,7 @@ const cities = meta.cities.map(c => {
              : (s.dt_day_apt != null ? { day: s.dt_day_apt - s.dt_day_priv, night: s.dt_night_apt - s.dt_night_priv } : null) };
 })
   .sort((a, b) => b.mean_dt_day - a.mean_dt_day);
-const DAY_FN = 'Денна ΔT Дніпра показана для повноти, але в статті не входить до денного порівняння міст: заміський еталон (степові поля, близько 35,5 °C) такий самий гарячий, як забудова, тому ΔT близька до нуля. Нічна ΔT, UTFVI, NDVI й тип забудови для Дніпра порівнянні з іншими містами.';
+const DAY_FN = 'Денний перегрів Дніпра показано для повноти, але в статті він не входить до денного порівняння міст: степові поля довкола (близько 35,5 °C) такі самі гарячі, як забудова, тому перегрів близький до нуля. Нічний перегрів, UTFVI, зелень і тип забудови для Дніпра порівнянні з іншими містами.';
 const star = c => c.dayOk ? '' : '*';
 const withType = cities.filter(c => c.diff);
 
@@ -77,7 +77,7 @@ function headline() {
   const diffs = withType.map(c => c.diff.day);
   const allSig = withType.every(c => c.diff.dayCI && c.diff.dayCI[0] > 0);
   const tiles = [
-    ['Найсильніший денний острів', `${signed(byDay.mean_dt_day)} °C`, byDay.plain],
+    ['Найсильніший денний перегрів', `${signed(byDay.mean_dt_day)} °C`, byDay.plain],
     ['Найменше охолодження вночі', `${signed(byNight.mean_dt_night)} °C`, byNight.plain],
     ['Багатоповерхівки тепліші за приватний сектор', `${fmt(Math.min(...diffs), 1)}–${fmt(Math.max(...diffs), 1)} °C`,
      `удень, у ${withType.length} містах${allSig ? '; 95 % довірчий інтервал скрізь вищий за нуль' : ''}`]
@@ -110,7 +110,7 @@ function chartDT() {
       const m = v >= 0 ? bar(svg, x(0), x(v), yy, bh, C[k]) : barLeft(svg, x(v), x(0), yy, bh, C[k]);
       text(svg, v >= 0 ? x(v) + 6 : x(v) - 6, yy + bh / 2 + 1, signed(v) + (off ? '*' : ''),
            { 'dominant-baseline': 'middle', class: 'val', 'text-anchor': v >= 0 ? 'start' : 'end' });
-      hover(m, `<b>${c.plain}</b>, ${lab}<br>ΔT ${signed(v, 2)} °C` + (off ? `<br>* ${DAY_FN}` : ''));
+      hover(m, `<b>${c.plain}</b>, ${lab}<br>перегрів ${signed(v, 2)} °C` + (off ? `<br>* ${DAY_FN}` : ''));
     });
   });
   svgEl('line', { x1: x(0), x2: x(0), y1: top, y2: H - 20, class: 'base' }, svg);
@@ -132,14 +132,14 @@ function chartUTFVI() {
     const barEl = document.createElement('div');
     barEl.style.cssText = 'display:flex;gap:2px;height:28px';
     barEl.setAttribute('role', 'img');
-    barEl.setAttribute('aria-label', `${c.name}: ` + U.classnames.map((n, i) => `${n} ${pct(c.share_utfvi[i])}`).join(', '));
+    barEl.setAttribute('aria-label', `${c.name}: ` + U.plain.map((n, i) => `${n} ${pct(c.share_utfvi[i])}`).join(', '));
     c.share_utfvi.forEach((s, i) => {
       if (!s) return;
       const seg = document.createElement('div');
       const fill = U.colors[i];
       seg.style.cssText = `flex:${s} 1 0;min-width:0;background:${fill};border-radius:4px;display:flex;align-items:center;padding-left:6px;font-size:11.5px;color:${lum(fill) > 0.35 ? '#1f1d1a' : '#fff'};white-space:nowrap;overflow:visible`;
       seg.dataset.share = s;
-      hover(seg, `<b>${c.name}</b><br>клас «${U.classnames[i]}» (UTFVI ${U.labels[i]})<br>${pct(s)} кварталів забудови`);
+      hover(seg, `<b>${c.name}</b><br>«${U.plain[i]}», екологічний стан «${U.classnames[i]}» (UTFVI ${U.labels[i]})<br>${pct(s)} забудованих комірок`);
       barEl.append(seg);
     });
     row.append(barEl);
@@ -181,7 +181,7 @@ function chartType() {
       const hit = svgEl('rect', { x: x(ci ? ci[0] : v) - 8, y: yy - 7, width: Math.max(16, x(ci ? ci[1] : v) - x(ci ? ci[0] : v) + 16), height: 14, fill: 'transparent' }, svg);
       hover(hit, `<b>${c.plain}</b>, ${lab}<br>багатоповерхівки тепліші на ${fmt(v, 2)} °C` +
                  (ci ? `<br>95 % ДІ: ${fmt(ci[0], 2)}…${fmt(ci[1], 2)} °C` : '') +
-                 (c.diff.nA ? `<br>${c.diff.nA} і ${c.diff.nP} кварталів у вибірці` : ''));
+                 (c.diff.nA ? `<br>${c.diff.nA} і ${c.diff.nP} комірок у вибірці` : ''));
     });
   });
 }
@@ -215,7 +215,7 @@ function notes() {
 }
 
 legend('lg-dt', [[C.day, 'Удень'], [C.night, 'Уночі']]);
-legend('lg-utfvi', L.utfvi.colors.map((c, i) => [c, `${L.utfvi.classnames[i]} (${L.utfvi.labels[i]})`]));
+legend('lg-utfvi', L.utfvi.colors.map((c, i) => [c, `${L.utfvi.plain[i]} (${L.utfvi.labels[i]})`]));
 legend('lg-type', [[C.day, 'Удень', true], [C.night, 'Уночі', true]]);
 headline(); ndvi(); table(); notes();
 for (const id of ['fn-dt', 'fn-tbl']) {

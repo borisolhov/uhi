@@ -1,4 +1,4 @@
-import { cellOf, cellPolygon, valuesAt, classIndex, fmt } from './grid.js';
+import { cellOf, cellPolygon, hexesInBox, valuesAt, classIndex, fmt } from './grid.js';
 
 const BASEMAP = 'https://tiles.openfreemap.org/styles/positron';
 const GEOCODER = 'https://nominatim.openstreetmap.org/search';
@@ -7,6 +7,8 @@ const ATTRIBUTION = [
   'Dynamic World (Google, WRI)', 'будівлі © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> (ODbL)',
   'пошук адреси: Nominatim'
 ].join(' · ');
+// З цього масштабу комірки малюються векторними шестикутниками з тонкими межами (до нього — картинкою).
+const HEX_ZOOM = 14;
 
 const $ = id => document.getElementById(id);
 const state = { city: null, layer: 'dt_day', cell: null, data: {}, meta: null, layers: null, order: null };
@@ -20,17 +22,18 @@ state.meta = meta;
 state.layers = layersCfg.layers;
 state.order = layersCfg.order;
 
-if (meta.cities.some(c => c.synthetic)) {
-  const b = $('banner');
-  b.textContent = 'Демонстраційна версія: ΔT, UTFVI і NDVI тут синтетичні, лише для перевірки сайту. Тип забудови — справжні дані OSM.';
-  b.hidden = false;
-}
+// Діапазон «багатоповерхівки тепліші за приватний сектор» зі статті — для пояснення в картці
+const diffs = meta.cities.map(c => c.article?.apt_minus_priv).filter(Boolean);
+const RANGE = diffs.length ? {
+  day: [Math.min(...diffs.map(d => d.day)), Math.max(...diffs.map(d => d.day))],
+  night: [Math.min(...diffs.map(d => d.night)), Math.max(...diffs.map(d => d.night))]
+} : null;
 
-// стан з адресного рядка: #city=kyiv&layer=dt_night
+// стан з адресного рядка: #city=kyiv&layer=dt_night&pt=lat,lon
 const hash = new URLSearchParams(location.hash.slice(1));
 state.city = meta.cities.find(c => c.id === hash.get('city')) || meta.cities[0];
 if (state.order.includes(hash.get('layer'))) state.layer = hash.get('layer');
-const startPt = (hash.get('pt') || '').split(',').map(Number);   // поширене посилання на точку
+const startPt = (hash.get('pt') || '').split(',').map(Number);
 const MOBILE = matchMedia('(max-width: 760px)');
 
 // ---------- Карта ----------
@@ -47,21 +50,61 @@ map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-ri
 map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
 map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: ATTRIBUTION }));
 
+const opacity = () => +$('opacity').value;
+
 map.on('load', () => {
   const firstSymbol = map.getStyle().layers.find(l => l.type === 'symbol')?.id;
   map.addSource('heat', { type: 'image', url: imageUrl(), coordinates: state.city.corners });
   map.addLayer({
     id: 'heat', type: 'raster', source: 'heat',
-    paint: { 'raster-opacity': +$('opacity').value, 'raster-resampling': 'nearest', 'raster-fade-duration': 0 }
+    paint: { 'raster-opacity': rasterOpacity(), 'raster-resampling': 'nearest', 'raster-fade-duration': 0 }
   }, firstSymbol);
+  map.addSource('hex', { type: 'geojson', data: emptyFC() });
+  map.addLayer({ id: 'hex-fill', type: 'fill', source: 'hex', minzoom: HEX_ZOOM,
+    paint: { 'fill-color': ['get', 'c'], 'fill-opacity': opacity() } }, firstSymbol);
+  map.addLayer({ id: 'hex-line', type: 'line', source: 'hex', minzoom: HEX_ZOOM,
+    paint: { 'line-color': '#ffffff', 'line-width': ['interpolate', ['linear'], ['zoom'], 14, .4, 17, 1.2], 'line-opacity': .7 } }, firstSymbol);
   map.addSource('cell', { type: 'geojson', data: emptyFC() });
   map.addLayer({ id: 'cell-halo', type: 'line', source: 'cell', paint: { 'line-color': '#fff', 'line-width': 5 } });
   map.addLayer({ id: 'cell', type: 'line', source: 'cell', paint: { 'line-color': '#1f1d1a', 'line-width': 2 } });
   if (startPt.length === 2 && startPt.every(Number.isFinite)) {
-    map.jumpTo({ center: [startPt[1], startPt[0]], zoom: 14 });
+    map.jumpTo({ center: [startPt[1], startPt[0]], zoom: 15 });
     selectPoint(startPt[1], startPt[0], { quiet: true });
   }
+  updateHexes();
 });
+map.on('moveend', updateHexes);
+map.on('click', e => selectPoint(e.lngLat.lng, e.lngLat.lat));
+map.getCanvas().style.cursor = 'crosshair';
+
+// На загальних масштабах — картинка, на великих — векторні шестикутники (картинка ховається).
+function rasterOpacity() { return ['step', ['zoom'], opacity(), HEX_ZOOM, 0]; }
+
+// Векторні шестикутники лише для видимої частини карти: кількасот–кілька тисяч комірок.
+let hexJob = 0;
+async function updateHexes() {
+  const src = map.getSource('hex');
+  if (!src) return;
+  if (map.getZoom() < HEX_ZOOM) { src.setData(emptyFC()); return; }
+  const job = ++hexJob, c = state.city, L = state.layers[state.layer];
+  const data = await loadValues(c);
+  if (job !== hexJob) return;
+  const b = map.getBounds(), g = c.grid;
+  const pts = [[b.getWest(), b.getSouth()], [b.getWest(), b.getNorth()], [b.getEast(), b.getSouth()], [b.getEast(), b.getNorth()]]
+    .map(p => proj4('EPSG:4326', g.proj4, p));
+  const xs = pts.map(p => p[0]), ys = pts.map(p => p[1]);
+  const cells = hexesInBox(c, Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys), 9000);
+  const k = c.bands.indexOf(state.layer), n = g.width * g.height, features = [];
+  for (const cell of cells) {
+    const raw = data[k * n + cell.row * g.width + cell.col];
+    if (raw === c.nodata) continue;
+    const i = classIndex(L, raw / c.scales[k]);
+    if (i < 0) continue;
+    features.push({ type: 'Feature', properties: { c: L.colors[i] },
+                    geometry: { type: 'Polygon', coordinates: [cellPolygon(proj4, c, cell)] } });
+  }
+  src.setData({ type: 'FeatureCollection', features });
+}
 
 // Коротке повідомлення внизу екрана (телефон)
 let toastTimer;
@@ -72,11 +115,8 @@ function toast(msg) {
   clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), 3200);
 }
 
-// Спливна підказка біля точки кліку: значення поточного шару + перехід до повної картки
-const popup = new maplibregl.Popup({ closeButton: true, closeOnClick: false, maxWidth: '260px', offset: 10, className: 'pt-popup' });
-
-map.on('click', e => selectPoint(e.lngLat.lng, e.lngLat.lat));
-map.getCanvas().style.cursor = 'crosshair';
+// Спливна підказка біля точки кліку: проста мітка + значення + перехід до повної картки
+const popup = new maplibregl.Popup({ closeButton: true, closeOnClick: false, focusAfterOpen: false, maxWidth: '270px', offset: 10, className: 'pt-popup' });
 
 // ---------- Інтерфейс ----------
 renderCities();
@@ -84,10 +124,10 @@ renderLayers();
 renderLegend();
 updateSummary();
 
-$('opacity').addEventListener('input', e => {
-  if (map.getLayer('heat')) map.setPaintProperty('heat', 'raster-opacity', +e.target.value);
+$('opacity').addEventListener('input', () => {
+  if (map.getLayer('heat')) map.setPaintProperty('heat', 'raster-opacity', rasterOpacity());
+  if (map.getLayer('hex-fill')) map.setPaintProperty('hex-fill', 'fill-opacity', opacity());
 });
-
 $('sheetHandle').addEventListener('click', () => toggleSheet());
 
 function toggleSheet(open) {
@@ -101,6 +141,7 @@ function renderCities() {
   $('cities').innerHTML = '';
   for (const c of meta.cities) {
     const b = el('button', 'chip', c.name);
+    b.type = 'button';
     b.setAttribute('role', 'radio');
     b.setAttribute('aria-checked', String(c.id === state.city.id));
     b.onclick = () => setCity(c);
@@ -113,10 +154,13 @@ function renderLayers() {
   for (const k of state.order) {
     const L = state.layers[k];
     const b = el('button', 'layer');
+    b.type = 'button';
     b.setAttribute('role', 'radio');
     b.setAttribute('aria-checked', String(k === state.layer));
     b.disabled = !state.city.layers.includes(k);
-    b.append(el('span', 't', L.title), el('span', 'u', L.unit), el('span', 'd', L.short));
+    const head = el('span', 'layer-head');
+    head.append(el('span', 'layer-title', L.title), el('span', 'code', L.code + (L.unit ? `, ${L.unit}` : '')));
+    b.append(head, el('span', 'layer-desc', L.short));
     b.onclick = () => setLayer(k);
     $('layers').append(b);
   }
@@ -126,21 +170,29 @@ function renderLegend() {
   const L = state.layers[state.layer];
   const box = $('legend');
   box.innerHTML = '';
-  if (L.unit) box.append(el('div', 'unit', `${L.title}, ${L.unit}`));
   L.colors.forEach((c, i) => {
-    const row = el('div', 'row');
-    const sw = el('span', 'sw'); sw.style.background = c;
-    row.append(sw, el('span', 'lab', L.labels[i]));
-    if (L.classnames) row.append(el('span', 'cls', L.classnames[i]));
+    const row = el('div', 'legend-item');
+    const sw = el('span', 'swatch'); sw.style.background = c;
+    row.append(sw, el('span', 'legend-plain', L.plain[i]));
+    if (L.kind === 'classes') row.append(el('span', 'legend-range', L.labels[i] + (L.unit ? ` ${L.unit}` : '')));
     box.append(row);
   });
+  // компактна легенда поверх карти (телефон): смуга кольорів і крайні мітки
+  const mini = $('mapLegend');
+  mini.innerHTML = '';
+  mini.append(el('div', 'map-legend-title', L.title));
+  const bar = el('div', 'map-legend-bar');
+  L.colors.forEach(c => { const s = el('span'); s.style.background = c; bar.append(s); });
+  const ends = el('div', 'map-legend-ends');
+  ends.append(el('span', null, L.plain[0]), el('span', null, L.plain[L.plain.length - 1]));
+  mini.append(bar, ends);
 }
 
 function updateSummary() {
   let sum = `${state.city.name} · ${state.layers[state.layer].title}`;
   if (state.cell) {                       // у згорнутій шторці видно значення вибраної точки
-    const [val, txt] = describe(state.layer, state.cell.v[state.layer]);
-    sum += ': ' + (val || txt);
+    const d = describe(state.layer, state.cell.v[state.layer]);
+    sum += ': ' + cap(d.plain);
   }
   $('sheetSummary').textContent = sum;
   const pt = state.cell ? `&pt=${state.cell.lat.toFixed(5)},${state.cell.lon.toFixed(5)}` : '';
@@ -159,7 +211,7 @@ function setCity(c) {
 
 function setLayer(k) {
   state.layer = k;
-  renderLayers(); renderLegend(); updateSummary(); refreshImage();
+  renderLayers(); renderLegend(); updateSummary(); refreshImage(); updateHexes();
   if (state.cell) { showCell(); showPopup(); }
 }
 
@@ -204,17 +256,40 @@ async function selectPoint(lon, lat, opts = {}) {
   }
 }
 
-// Підказка біля точки: поточний шар великим числом + кнопка до повної картки
+// Опис значення показника k: проста мітка, число з одиницею, пояснення, колір класу
+function describe(k, x) {
+  const L = state.layers[k];
+  const i = classIndex(L, x);
+  const color = i >= 0 ? L.colors[i] : 'transparent';
+  if (k === 'bld_type' && x === 0) return { plain: 'немає даних', note: 'комірка поза зоною, для якої завантажено дані OpenStreetMap', color: 'transparent', empty: true };
+  if (x === null) {
+    const note = k === 'dt_night' ? 'менше 5 придатних нічних знімків для цієї комірки'
+      : k === 'bld_type' ? (state.city.osm === false ? 'дані OpenStreetMap для цього міста ще не оброблено' : 'будівель у комірці немає')
+      : 'немає даних для цієї комірки';
+    return { plain: 'немає даних', note, color: 'transparent', empty: true };
+  }
+  if (L.kind === 'categories') return { plain: L.plain[i] ?? '—', note: L.explain[i] ?? '', color };
+  let note = L.explain[i];
+  if (L.classnames) note += `; екологічний стан «${L.classnames[i]}»`;
+  if (k === 'dt_day' && state.city.dt_day_comparable === false)
+    note += '. * У статті денна ΔT цього міста не входить до порівняння міст: заміська місцевість дуже гаряча';
+  const value = (k.startsWith('dt_') && x > 0 ? '+' : '') + fmt(x, L.decimals) + (L.unit ? ' ' + L.unit : '');
+  return { plain: L.plain[i], value, note, color };
+}
+
+// Підказка біля точки: проста мітка великим, число й пояснення під нею
 function showPopup() {
   if (!state.cell || MOBILE.matches) return;
   const { v, lon, lat } = state.cell, k = state.layer, L = state.layers[k];
-  const [val, txt, color] = describe(k, v[k]);
+  const d = describe(k, v[k]);
   const box = el('div', 'pp');
   const head = el('div', 'pp-head');
-  const dot = el('span', 'pp-dot'); dot.style.background = color;
-  head.append(dot, el('span', 'pp-name', L.title));
-  box.append(head, el('div', 'pp-val', val || txt), el('div', 'pp-txt', val ? txt : ''));
-  const more = el('button', 'pp-more', 'Усі показники кварталу →');
+  const dot = el('span', 'pp-dot'); dot.style.background = d.color;
+  head.append(dot, el('span', null, `${L.title} (${L.code})`));
+  box.append(head, el('div', 'pp-plain', cap(d.plain)));
+  if (d.value) box.append(el('div', 'pp-value', d.value));
+  const more = el('button', 'pp-more', 'Усі показники й пояснення →');
+  more.type = 'button';
   more.onclick = () => revealCard(false, true);
   box.append(more);
   popup.setLngLat([lon, lat]).setDOMContent(box).addTo(map);
@@ -225,7 +300,7 @@ function scrollToCard(scroller, quiet) {
   scroller.scrollTo({ top, behavior: quiet ? 'auto' : 'smooth' });
 }
 
-// Прокрутити панель до картки кварталу й коротко підсвітити її
+// Прокрутити панель до картки комірки й коротко підсвітити її
 function revealCard(quiet, force) {
   const info = $('info'), panel = $('panel');
   const r = info.getBoundingClientRect(), pr = panel.getBoundingClientRect();
@@ -234,60 +309,84 @@ function revealCard(quiet, force) {
   if (!quiet) { info.classList.remove('flash'); void info.offsetWidth; info.classList.add('flash'); }
 }
 
-// [значення, пояснення, колір класу] для показника k
-function describe(k, x) {
-  const L = state.layers[k];
-  const i = classIndex(L, x), color = i >= 0 ? L.colors[i] : 'transparent';
-  if (k === 'bld_type' && x === 0) return ['', 'квартал поза зоною, для якої завантажено дані OpenStreetMap', 'transparent'];
-  if (x === null) {
-    return ['', k === 'dt_night' ? 'менше 5 придатних нічних знімків для цього кварталу'
-          : k === 'bld_type' ? (state.city.osm === false ? 'дані OpenStreetMap для цього міста ще не оброблено'
-                                                          : 'будівель у кварталі немає')
-          : 'немає даних для цього кварталу', 'transparent'];
+// «Що може пояснювати це значення»: прості зв'язки з дахами, зеленню й типом забудови.
+// Це типові закономірності з дослідження, а не розрахунок причин для конкретної комірки.
+function whyLines(v) {
+  const out = [];
+  const roof = v.f_built, ndvi = v.ndvi, t = v.bld_type;
+  if (ndvi !== null && ndvi < 0 && (roof === null || roof < 0.05)) {
+    out.push('Схоже, це водойма: вода нагрівається повільно, тому вдень вона прохолодніша за суходіл.');
+    return out;
   }
-  if (L.kind === 'categories') return ['', L.labels[i] ?? '—', color];
-  let txt = L.explain[i] + (L.classnames ? ` (клас «${L.classnames[i]}»)` : '');
-  if (k === 'dt_day' && state.city.dt_day_comparable === false) txt += ' (* у статті денна ΔT цього міста не входить до порівняння міст: заміський еталон дуже гарячий)';
-  return [(k.startsWith('dt_') && x > 0 ? '+' : '') + fmt(x, L.decimals) + (L.unit ? ' ' + L.unit : ''), txt, color];
+  if (roof !== null) {
+    const p = fmt(roof * 100, 0) + ' %';
+    if (roof >= 0.3) out.push(`Дахи будівель займають ${p} площі — на сонці вони нагріваються найсильніше.`);
+    else if (roof >= 0.1) out.push(`Дахи будівель займають ${p} площі.`);
+    else if (v.urban === 1) out.push('Будівель майже немає: імовірно, тут дороги, майданчики чи пустир.');
+  }
+  if (ndvi !== null) {
+    // пороги — ті самі класи, що в шарі «Зелень»: < 0,3 мало, 0,3–0,4 помірно, ≥ 0,4 багато
+    const n = fmt(ndvi, 2), ci = classIndex(state.layers.ndvi, ndvi);
+    const hot = (v.dt_day !== null && v.dt_day >= 3) || (v.utfvi !== null && v.utfvi >= 0.010);
+    if (ci >= 4 && hot) out.push(`Зелені багато (NDVI ${n}), але комірка однаково гаряча: у межах 1 га поруч із деревами, імовірно, багато дахів і покриттів, і вони переважують.`);
+    else if (ci >= 4) out.push(`Зелені багато (NDVI ${n}): рослини затіняють поверхню й випаровують воду, тому вона прохолодніша.`);
+    else if (ci <= 2 && hot) out.push(`Зелені мало (NDVI ${n}): тіні й охолодження від рослин тут майже немає.`);
+    else if (ci <= 2) out.push(`Зелені мало (NDVI ${n}).`);
+    else out.push(`Зелені помірно (NDVI ${n}).`);
+  }
+  if (t === 1 && RANGE) out.push(`Переважають багатоповерхівки. У всіх містах дослідження вони тепліші за приватний сектор: удень на ${fmt(RANGE.day[0], 1)}–${fmt(RANGE.day[1], 1)} °C, уночі на ${fmt(RANGE.night[0], 1)}–${fmt(RANGE.night[1], 1)} °C.`);
+  if (t === 2) out.push('Переважають приватні будинки — зазвичай вони нагріваються менше, ніж багатоповерхова забудова.');
+  return out;
 }
 
 function showCell() {
   const { v, lon, lat } = state.cell;
   const box = $('info');
   box.innerHTML = '';
-  const h = el('h3', null, 'Квартал 100 × 100 м');
+  const h = el('h3', 'cell-title', 'Комірка ≈ 1 га');
   h.append(el('span', 'tag', v.urban === 1 ? 'забудова' : 'незабудована територія'));
-  box.append(h, el('p', 'meta', `${lat.toFixed(5)}° пн. ш., ${lon.toFixed(5)}° сх. д.`));
+  box.append(h, el('p', 'cell-coords', `${lat.toFixed(5)}° пн. ш., ${lon.toFixed(5)}° сх. д.`));
 
   for (const k of state.order) {
     const L = state.layers[k];
-    const [val, txt, color] = describe(k, v[k]);
-    const empty = !val && (v[k] === null || (k === 'bld_type' && v[k] === 0));
-    const row = el('button', 'metric' + (k === state.layer ? ' active' : '') + (empty ? ' empty' : ''));
+    const d = describe(k, v[k]);
+    const row = el('button', 'metric' + (k === state.layer ? ' active' : '') + (d.empty ? ' empty' : ''));
     row.type = 'button';
     row.disabled = !state.city.layers.includes(k);
     row.title = row.disabled ? '' : `Показати шар «${L.title}» на карті`;
-    const dot = el('span', 'dot'); dot.style.background = color;
-    row.append(dot, el('span', 'name', L.title), el('span', 'val', val || (empty ? 'немає даних' : '')), el('span', 'txt', txt));
+    const dot = el('span', 'swatch'); dot.style.background = d.color;
+    row.append(dot, el('span', 'metric-name', L.title), el('span', 'metric-value', d.value || ''),
+               el('span', 'metric-plain', cap(d.plain)), el('span', 'metric-note', d.note));
     if (!row.disabled) row.onclick = () => setLayer(k);
     box.append(row);
   }
-  const share = el('button', 'share', 'Скопіювати посилання на цю точку');
+
+  const why = whyLines(v);
+  if (why.length) {
+    const w = el('div', 'why');
+    w.append(el('h4', null, 'Що може пояснювати ці значення'));
+    const ul = el('ul');
+    why.forEach(t => ul.append(el('li', null, t)));
+    w.append(ul, el('p', 'why-note', 'Це типові зв\'язки за даними дослідження, а не точний розрахунок причин для цієї комірки. Дороги й асфальт окремо не враховано.'));
+    box.append(w);
+  }
+
+  const share = el('button', 'btn btn-quiet share', 'Скопіювати посилання на цю комірку');
   share.type = 'button';
   share.onclick = async () => {
     try { await navigator.clipboard.writeText(location.href); share.textContent = 'Посилання скопійовано ✓'; }
     catch { share.textContent = 'Скопіюйте адресу з рядка браузера'; }
-    setTimeout(() => { share.textContent = 'Скопіювати посилання на цю точку'; }, 2500);
+    setTimeout(() => { share.textContent = 'Скопіювати посилання на цю комірку'; }, 2500);
   };
   box.append(share);
-  if (state.city.note) box.append(el('p', 'city-note', state.city.note));
+  if (state.city.note) box.append(el('p', 'note-box', state.city.note));
 }
 
 function clearSelection() {
   state.cell = null;
   popup.remove();
   map.getSource('cell')?.setData(emptyFC());
-  $('info').innerHTML = '<p class="placeholder">Оберіть точку на карті, щоб побачити показники кварталу.</p>';
+  $('info').innerHTML = '<p class="placeholder">Клацніть по карті або знайдіть адресу, щоб побачити показники комірки й пояснення.</p>';
 }
 
 async function loadValues(c) {
@@ -343,6 +442,7 @@ $('search').addEventListener('submit', async e => {
 // ---------- Допоміжне ----------
 function imageUrl() { return `data/${state.city.id}/${state.layer}.png`; }
 function emptyFC() { return { type: 'FeatureCollection', features: [] }; }
+function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
 function boundsOf(c) {
   const xs = c.corners.map(p => p[0]), ys = c.corners.map(p => p[1]);
   return [[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]];

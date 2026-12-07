@@ -25,7 +25,7 @@ for bld in sorted(OSM.glob("*_osm_bld.tif")):
     H, W = f.shape
     yy, xx = np.mgrid[0:H, 0:W]
     inside = (xx - W / 2 + 0.5) ** 2 + (yy - H / 2 + 0.5) ** 2 <= (W / 2) ** 2   # коло аналізу
-    dens = gaussian_filter(f, 2)                                   # «щільність забудови» кварталу
+    dens = gaussian_filter(f, 2)                                   # «щільність забудови» комірки
     ndvi = np.clip(0.72 - 1.6 * dens - 0.4 * f + rng.normal(0, 0.05, f.shape), -0.1, 0.85)
     dt_day = -1.0 + 14 * dens + 3 * f - 4 * (ndvi - 0.4) + rng.normal(0, 0.5, f.shape)
     dt_night = 0.2 + 5 * dens + 0.02 * h + rng.normal(0, 0.25, f.shape)
