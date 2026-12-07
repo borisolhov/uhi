@@ -48,6 +48,7 @@ const map = new maplibregl.Map({
   maxZoom: 17,
   minZoom: 5
 });
+if (CFG.fillView) map.jumpTo(map.cameraForBounds(viewOf(state.city), { padding: 0 }));
 map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'top-right');
 map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
 map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: ATTRIBUTION }));
@@ -207,7 +208,8 @@ function setCity(c) {
   if (!c.layers.includes(state.layer)) state.layer = c.layers[0];
   clearSelection();
   renderCities(); renderLayers(); renderLegend(); updateSummary(); refreshImage();
-  map.fitBounds(boundsOf(c), { padding: 20, duration: 600 });
+  if (CFG.fillView) map.fitBounds(viewOf(c), { padding: 0, duration: 600 });
+  else map.fitBounds(boundsOf(c), { padding: 20, duration: 600 });
   $('results').hidden = true;
 }
 
@@ -445,6 +447,20 @@ $('search').addEventListener('submit', async e => {
 function imageUrl() { return `data/${state.city.id}/${state.layer}.png`; }
 function emptyFC() { return { type: 'FeatureCollection', features: [] }; }
 function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+// Заповнений екран: найбільший прямокутник із пропорціями видимої карти, що вміщається в коло аналізу
+// (з невеликим запасом), навколо центру міста — без порожніх кутів довкола кола.
+function viewOf(c) {
+  const g = c.grid, R = g.width * g.res / 2 * 0.94;
+  const cx = g.x0 + g.width * g.res / 2, cy = g.y0 - g.height * g.res / 2;
+  const el = map.getContainer(), W = el.clientWidth || 1, H = el.clientHeight || 1;
+  // на телефоні низ карти закриває згорнута шторка — рахуємо лише видиму частину
+  const h = MOBILE.matches ? Math.max(1, H - 64) : H;
+  const th = Math.atan2(h, W), hw = R * Math.cos(th), hh = R * Math.sin(th);
+  const sw = proj4(g.proj4, 'EPSG:4326', [cx - hw, cy - hh]), ne = proj4(g.proj4, 'EPSG:4326', [cx + hw, cy + hh]);
+  const nw = proj4(g.proj4, 'EPSG:4326', [cx - hw, cy + hh]), se = proj4(g.proj4, 'EPSG:4326', [cx + hw, cy - hh]);
+  // береться внутрішній прямокутник у градусах, щоб і після перепроєкції кути лишались у колі
+  return [[Math.max(sw[0], nw[0]), Math.max(sw[1], se[1])], [Math.min(ne[0], se[0]), Math.min(ne[1], nw[1])]];
+}
 function boundsOf(c) {
   const xs = c.corners.map(p => p[0]), ys = c.corners.map(p => p[1]);
   return [[Math.min(...xs), Math.min(...ys)], [Math.max(...xs), Math.max(...ys)]];

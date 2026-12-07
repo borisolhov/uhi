@@ -12,11 +12,13 @@ const signed = v => v == null ? '—' : (v > 0 ? '+' : '') + fmt(v, 1);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
 // ---------- Жива міні-карта: центр Івано-Франківська з вулицями й підписами ----------
-const IF = meta.cities.find(c => c.id === 'ivano_frankivsk');
+// місто превью задається у window.UHI.hero (пробні версії), типово — центр Івано-Франківська
+const HERO = { city: 'ivano_frankivsk', center: [24.7111, 48.9215], zoom: 12.6, ...(CFG.hero || {}) };
+const IF = meta.cities.find(c => c.id === HERO.city);
 if (window.maplibregl && IF) {
   const m = new maplibregl.Map({
     container: 'heroMap', style: 'https://tiles.openfreemap.org/styles/positron',
-    center: [24.7111, 48.9215], zoom: 12.6, interactive: false, attributionControl: false
+    center: HERO.center, zoom: HERO.zoom, interactive: false, attributionControl: false
   });
   // контейнер міг змінити розмір після першого виміру (шрифти, сітка на телефоні) — переміряємо
   new ResizeObserver(() => m.resize()).observe(document.getElementById('heroMap'));
