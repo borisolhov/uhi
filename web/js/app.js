@@ -11,7 +11,9 @@ const ATTRIBUTION = [
 const HEX_ZOOM = 14;
 
 const $ = id => document.getElementById(id);
-const state = { city: null, layer: 'dt_day', cell: null, data: {}, meta: null, layers: null, order: null };
+// Налаштування версії сайту (window.UHI задають сторінки пробних версій, напр. web/v2/): стартовий шар і порядок шарів
+const CFG = window.UHI || {};
+const state = { city: null, layer: CFG.defaultLayer || 'dt_day', cell: null, data: {}, meta: null, layers: null, order: null };
 
 // ---------- Завантаження ----------
 const [meta, layersCfg] = await Promise.all([
@@ -20,7 +22,7 @@ const [meta, layersCfg] = await Promise.all([
 ]);
 state.meta = meta;
 state.layers = layersCfg.layers;
-state.order = layersCfg.order;
+state.order = CFG.order || layersCfg.order;
 
 // Діапазон «багатоповерхівки тепліші за приватний сектор» зі статті — для пояснення в картці
 const diffs = meta.cities.map(c => c.article?.apt_minus_priv).filter(Boolean);
@@ -196,7 +198,7 @@ function updateSummary() {
   }
   $('sheetSummary').textContent = sum;
   const pt = state.cell ? `&pt=${state.cell.lat.toFixed(5)},${state.cell.lon.toFixed(5)}` : '';
-  history.replaceState(null, '', `#city=${state.city.id}&layer=${state.layer}${pt}`);
+  history.replaceState(null, '', location.pathname + `#city=${state.city.id}&layer=${state.layer}${pt}`);
 }
 
 function setCity(c) {

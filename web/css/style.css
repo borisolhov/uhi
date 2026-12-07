@@ -366,3 +366,6 @@ body.map-page { height: 100dvh; overflow: hidden; }
   .hero-map { aspect-ratio: 16 / 9; }
 }
 .visually-hidden { position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+.variant-note { margin: var(--s3) 0 0; padding: var(--s2) var(--s3); background: var(--note-bg); border: 1px solid var(--note-line); color: var(--note-ink);
+                border-radius: var(--r-md); font-size: var(--fs-sm); line-height: var(--lh-sm); }
+.panel-body > .variant-note { margin: 0 0 var(--s4); }
